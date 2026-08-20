@@ -232,3 +232,6 @@ node_modules/
 
 # OpenCode local state
 .omo/
+
+# GitHub Actions workflows (excluded — PAT lacks workflow scope)
+.github/workflows/
