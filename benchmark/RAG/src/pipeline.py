@@ -127,6 +127,18 @@ class BenchmarkPipeline:
             self._update_report({
                     "Query Efficiency (Average Per Query)": {
                         "Average Retrieval Time (s)": sum(r['retrieval']['latency_sec'] for r in sorted_results) / total,
+                        "Average LLM Generation Time (s)": sum(r['llm']['generation_latency_sec'] for r in sorted_results) / total,
+                        "Average User Request Latency (s)": sum(r['user_latency_sec'] for r in sorted_results) / total,
+                        "Max User Request Latency (s)": max(r['user_latency_sec'] for r in sorted_results),
+                        "Max User Request Latency Breakdown": (lambda mx: {
+                            "query_id": mx['_global_index'],
+                            "question": mx['question'][:50],
+                            "retrieval_sec": mx['retrieval']['latency_sec'],
+                            "llm_generation_sec": mx['llm']['generation_latency_sec'],
+                            "other_sec": mx['user_latency_sec'] - mx['retrieval']['latency_sec'] - mx['llm']['generation_latency_sec'],
+                            "total_sec": mx['user_latency_sec'],
+                            "llm_output_tokens": mx['token_usage']['llm_output_tokens'],
+                        })(max(sorted_results, key=lambda r: r['user_latency_sec'])),
                         "Average Input Tokens": sum(r['token_usage']['total_input_tokens'] for r in sorted_results) / total,
                         "Average Output Tokens": sum(r['token_usage']['llm_output_tokens'] for r in sorted_results) / total,
                     }
@@ -219,7 +231,8 @@ class BenchmarkPipeline:
         self.monitor.worker_start()
         try:
             qa = task['qa']
-            
+
+            t_query_start = time.time()
             t0 = time.time()
             # Get retrieval instruction from config, default to empty
             retrieval_instruction = self.config['execution'].get('retrieval_instruction', '')
@@ -254,22 +267,26 @@ class BenchmarkPipeline:
             
             full_prompt, meta = self.adapter.build_prompt(qa, context_blocks)
             
+            t_llm_start = time.time()
             ans_raw = self.llm.generate(full_prompt)
+            llm_latency = time.time() - t_llm_start
 
             ans = self.adapter.post_process_answer(qa, ans_raw, meta)
 
             in_tokens = self.db.count_tokens(full_prompt) + self.db.count_tokens(qa.question)
             out_tokens = self.db.count_tokens(ans)
+            user_latency = time.time() - t_query_start
             self.monitor.worker_end(tokens=in_tokens + out_tokens)
             
-            self.logger.info(f"[Query-{task['id']}] Q: {qa.question[:30]}... | Recall: {recall:.2f} | Latency: {latency:.2f}s")
+            self.logger.info(f"[Query-{task['id']}] Q: {qa.question[:30]}... | Recall: {recall:.2f} | Retrieval: {latency:.2f}s | LLM: {llm_latency:.2f}s | Total: {user_latency:.2f}s")
 
             return {
                 "_global_index": task['id'], "sample_id": task['sample_id'], "question": qa.question,
                 "gold_answers": qa.gold_answers, "category": str(qa.category), "evidence": qa.evidence,
                 "retrieval": {"latency_sec": latency, "uris": retrieved_uris},
-                "llm": {"final_answer": ans},
-                "metrics": {"Recall": recall}, "token_usage": {"total_input_tokens": in_tokens, "llm_output_tokens": out_tokens}
+                "llm": {"final_answer": ans, "generation_latency_sec": llm_latency},
+                "metrics": {"Recall": recall}, "token_usage": {"total_input_tokens": in_tokens, "llm_output_tokens": out_tokens},
+                "user_latency_sec": user_latency,
             }
         except Exception:
             self.monitor.worker_end(success=False)
